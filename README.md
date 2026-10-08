@@ -25,8 +25,8 @@ URL → download → extract audio → transcribe → translate → dub/subtitle
 
 Jetson has **unified memory** — CPU and GPU share the same 8GB pool. That drives most of the architecture:
 
-- **Subprocess isolation for Whisper.** CUDA contexts don't fully release inside the same process. Whisper runs in a spawned subprocess so its VRAM is guaranteed back before the translator loads.
-- **Explicit load/unload lifecycle.** Every heavy model (`WhisperModel`, `NLLBModel`) inherits `BaseModel`, which enforces a `lifecycle()` context manager — load, use, unload, `gc.collect()` — even on exceptions.
+- **Subprocess isolation for Whisper.** CUDA contexts don't fully release inside the same process. Whisper runs in a spawned subprocess so its VRAM is guaranteed back before the translator loads. The `models/` package deliberately has no re-exports — a barrel there would pull CTranslate2 into the parent process and defeat the isolation.
+- **Explicit load/unload lifecycle.** `WhisperModel` and `NLLBModel` are context managers — `__exit__` unloads and runs `gc.collect()` even when the body raises, so VRAM is never held past a stage.
 - **Strict stage boundaries.** Each pipeline stage takes typed `Segment` dataclasses in and yields them out. No stage silently swallows failure — they raise, and `main.py` handles the abort.
 
 ## Requirements
@@ -66,9 +66,8 @@ main.py                        # orchestration only, no business logic
 video_translator/
 ├── config.py                  # single Config dataclass, all tunables
 ├── models/
-│   ├── base.py                 # BaseModel — enforces load/use/unload lifecycle
 │   ├── whisper_model.py        # faster-whisper wrapper, RAM guard
-│   ├── nllb_model.py           # NLLB + CTranslate2 wrapper, VRAM guard
+│   ├── nllb_model.py           # NLLB + CTranslate2 wrapper, conversion cache
 │   └── segment.py               # Segment dataclass — passed between all stages
 ├── pipeline/
 │   ├── downloader.py           # yt-dlp
@@ -88,6 +87,7 @@ video_translator/
 - Only Russian ships distinct male/female Piper voices, and only the Russian voices are checked into `models/`; other languages reuse one voice for both genders until more Piper models are added.
 - TTS can only speed up to fit a time slot (`--max-tempo`), never slow down — segments that finish early just end early.
 - Silent/unvocalizable TTS segments are dropped; original audio is kept in that window instead of a dub.
+- Dubs are not reproducible run to run — Piper samples generator noise, so the same text yields slightly different audio, and a slightly different length, every time. There is no seed option: `--noise_scale 0 --noise_w 0` is the only way to get byte-identical output, at the cost of flat prosody, and zeroing just one of the two is not enough. Worth knowing before you try to diff two runs to validate a change.
 - The SoC overcurrent counter (`/sys/class/hwmon/hwmon*/oc3_event_cnt`) occasionally increments mid-run on the uncapped `MAXN_SUPER` power profile. `oc3` is Orin's *instantaneous* overcurrent alarm on `VDD_IN` (limit `curr1_crit` = 5040 mA ≈ 25.2 W); it trips on how fast current rises, not how much is drawn — a stage boundary such as Whisper's CUDA cold start ramps CPU, GPU and memory together in a few ms. Average draw (`oc2`) and supply voltage (`oc1`) never alarm. The firmware answers with a microsecond clock clamp, so it is harmless. `--debug` reports which stage it fired in; `sudo nvpmodel -m 1` (25 W) restores the clock ceilings that prevent it.
 
 ## License
